@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Interactive terminal launcher for the VCMC workflow."""
+
+from __future__ import annotations
+
+import argparse
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+
+PROGRAMS = {
+    "sample": ("Generate sampling", "generate_sampling.py"),
+    "cluster": ("Apply clustering", "cluster_geometries.py"),
+    "plot": ("Plot spectra", "plot_spectra.py"),
+    "validate": ("Validate spectral sampling", "validate_spectra.py"),
+    "tests": ("Run full parameter-test suite (slow)", "parameter_tests.py"),
+}
+
+
+def show_workflow_help() -> int:
+    print(
+        """
+VCMC workflow help
+==================
+
+1. Generate sampling
+   Run `vcmc sample` from the directory containing the equilibrium POSCAR and
+   the phonon OUTCAR. VCMC asks for the number of geometries and
+   the random seed. Pressing Enter at the seed prompt creates and displays a
+   new random seed and pressing enter at the geometry prompt generates 500 
+   geometries. VCMC writes the generated geometries to `GeomInit`, the
+   sampling log to `DEBUG.txt`, and the accumulating sampling diagnostic in
+   HTML, PNG, and PDF formats.
+
+2. Apply clustering
+   Run `vcmc cluster` from the directory containing the `GeomInit` directory.
+   VCMC first asks whether to use the default clustering parameters or choose
+   them manually. The defaults are: scaling=None, gamma factor=1, Kernel PCA
+   components=5, r_cut=5.0 A, l_max=4, n_max=8, sigma=0.5 A, and budget=100.
+   VCMC writes the selected geometries and cluster mapping to `AcopVib`.
+
+3. Prepare and plot spectra
+   Every calculated spectrum must be stored in a file named `imag.dat` inside
+   its geometry directory. The auxiliary `plot.sh` script converts the spectral
+   output to the `imag.dat` format required by VCMC.
+
+   Run `vcmc plot` from the directory containing the `AcopVib` directory.
+   Each selected `AcopVib/GeomN` directory must already contain its `imag.dat`.
+   VCMC reads these files, calculates the population-weighted average, and
+   plots the spectra. It does not run the electronic-structure calculation.
+
+4. Validate spectral sampling
+   Run `vcmc validate` from the directory containing both `GeomInit` and
+   `AcopVib`. An `imag.dat` file must exist for every geometry in `GeomInit`
+   and for every selected geometry in `AcopVib`.
+
+5. Run parameter tests
+   Run `vcmc tests` from the directory containing `GeomInit`. Spectral tests
+   also require an `imag.dat` file inside every tested geometry directory.
+
+Instead of changing directory, you may specify it with `-C`, for example:
+    vcmc cluster -C /path/to/calculation
+""".strip()
+    )
+    return 0
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="vcmc",
+        description="VCMC terminal workflow manager.",
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=(*PROGRAMS, "help"),
+        help="Run one operation directly; omit it to open the interactive menu.",
+    )
+    parser.add_argument(
+        "--working-directory",
+        "-C",
+        default=".",
+        help="Directory containing POSCAR/OUTCAR or the GeomInit workflow folder.",
+    )
+    return parser.parse_args()
+
+
+def prompt_sampling_arguments() -> list[str]:
+    while True:
+        raw_samples = input("Number of geometries [500]: ").strip()
+        if not raw_samples:
+            number_of_samples = 500
+            break
+        try:
+            number_of_samples = int(raw_samples)
+        except ValueError:
+            print("Invalid value. Enter a positive integer.")
+            continue
+        if number_of_samples < 1:
+            print("Invalid value. Enter a positive integer.")
+            continue
+        break
+
+    while True:
+        raw_seed = input(
+            "Random seed [press Enter to generate one automatically]: "
+        ).strip()
+        if not raw_seed:
+            seed = secrets.randbelow(2**32)
+            print(f"Generated random seed: {seed}")
+            break
+        try:
+            seed = int(raw_seed)
+        except ValueError:
+            print("Invalid seed. Enter a non-negative integer or press Enter.")
+            continue
+        if seed < 0:
+            print("Invalid seed. Enter a non-negative integer or press Enter.")
+            continue
+        print(f"Using random seed: {seed}")
+        break
+
+    print(f"Number of geometries: {number_of_samples}")
+    return ["--samples", str(number_of_samples), "--seed", str(seed)]
+
+
+
+DEFAULT_CLUSTERING_PARAMETERS = {
+    "scaling": "None",
+    "gamma_factor": 1.0,
+    "pca_components": 5,
+    "r_cut": 5.0,
+    "l_max": 4,
+    "n_max": 8,
+    "sigma": 0.5,
+    "budget": 100,
+}
+
+
+def _prompt_choice(prompt: str, choices: dict[str, str], default: str) -> str:
+    while True:
+        raw = input(prompt).strip().lower()
+        if not raw:
+            return default
+        if raw in choices:
+            return choices[raw]
+        print("Invalid option. Please choose one of the listed values.")
+
+
+def _prompt_positive_float(prompt: str, default: float) -> float:
+    while True:
+        raw = input(f"{prompt} [{default}]: ").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            print("Invalid value. Enter a positive number.")
+            continue
+        if value <= 0.0:
+            print("Invalid value. Enter a positive number.")
+            continue
+        return value
+
+
+def _prompt_positive_int(prompt: str, default: int, allow_zero: bool = False) -> int:
+    while True:
+        raw = input(f"{prompt} [{default}]: ").strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            print("Invalid value. Enter an integer.")
+            continue
+        minimum = 0 if allow_zero else 1
+        if value < minimum:
+            condition = "non-negative" if allow_zero else "positive"
+            print(f"Invalid value. Enter a {condition} integer.")
+            continue
+        return value
+
+
+def prompt_clustering_arguments() -> list[str]:
+    defaults = DEFAULT_CLUSTERING_PARAMETERS
+
+    print()
+    print("Clustering parameters")
+    print("=====================")
+    print("1. Use default parameters")
+    print("2. Choose parameters manually")
+
+    while True:
+        raw_mode = input("Choose an option [1]: ").strip().lower()
+        if raw_mode in {"", "1", "default", "d"}:
+            use_defaults = True
+            break
+        if raw_mode in {"2", "custom", "c", "manual", "m"}:
+            use_defaults = False
+            break
+        print("Invalid option. Enter 1 for defaults or 2 to choose manually.")
+
+    if use_defaults:
+        values = defaults.copy()
+        print()
+        print("Using default clustering parameters:")
+    else:
+        print()
+        print("Choose each parameter. Press Enter to keep the value shown in brackets.")
+        print()
+
+        scaling = _prompt_choice(
+            "Scaling [None] (None/MinMax/Standard/L2): ",
+            {
+                "none": "None",
+                "minmax": "MinMax",
+                "standard": "Standard",
+                "l2": "L2",
+            },
+            defaults["scaling"],
+        )
+
+        gamma_factor = _prompt_positive_float(
+            "Gamma factor",
+            defaults["gamma_factor"],
+        )
+        pca_components = _prompt_positive_int(
+            "Kernel PCA components",
+            defaults["pca_components"],
+        )
+        r_cut = _prompt_positive_float(
+            "SOAP r_cut (angstrom)",
+            defaults["r_cut"],
+        )
+        l_max = _prompt_positive_int(
+            "SOAP l_max",
+            defaults["l_max"],
+            allow_zero=True,
+        )
+        n_max = _prompt_positive_int(
+            "SOAP n_max",
+            defaults["n_max"],
+        )
+        sigma = _prompt_positive_float(
+            "SOAP sigma (angstrom)",
+            defaults["sigma"],
+        )
+        budget = _prompt_positive_int(
+            "Selection budget",
+            defaults["budget"],
+        )
+
+        values = {
+            "scaling": scaling,
+            "gamma_factor": gamma_factor,
+            "pca_components": pca_components,
+            "r_cut": r_cut,
+            "l_max": l_max,
+            "n_max": n_max,
+            "sigma": sigma,
+            "budget": budget,
+        }
+
+        print()
+        print("Using selected clustering parameters:")
+
+    print(f"  Scaling:        {values['scaling']}")
+    print(f"  Gamma factor:   {values['gamma_factor']}")
+    print(f"  PCA components: {values['pca_components']}")
+    print(f"  r_cut:          {values['r_cut']} angstrom")
+    print(f"  l_max:          {values['l_max']}")
+    print(f"  n_max:          {values['n_max']}")
+    print(f"  sigma:          {values['sigma']} angstrom")
+    print(f"  Budget:         {values['budget']}")
+
+    return [
+        "--scaling", str(values["scaling"]),
+        "--gamma-factor", str(values["gamma_factor"]),
+        "--pca-components", str(values["pca_components"]),
+        "--r-cut", str(values["r_cut"]),
+        "--l-max", str(values["l_max"]),
+        "--n-max", str(values["n_max"]),
+        "--sigma", str(values["sigma"]),
+        "--budget", str(values["budget"]),
+    ]
+
+
+def run_program(command: str, working_directory: Path) -> int:
+    label, filename = PROGRAMS[command]
+    script = Path(__file__).resolve().parent / filename
+    if not script.is_file():
+        print(f"Error: VCMC component '{script}' was not found.", file=sys.stderr)
+        return 1
+
+    program_arguments = []
+    if command == "sample":
+        print()
+        program_arguments = prompt_sampling_arguments()
+    elif command == "cluster":
+        program_arguments = prompt_clustering_arguments()
+
+    print(f"\nStarting: {label}", flush=True)
+    print(f"Working directory: {working_directory}\n", flush=True)
+    result = subprocess.run(
+        [sys.executable, str(script), *program_arguments],
+        cwd=working_directory,
+        check=False,
+    )
+    if result.returncode == 0:
+        print(f"\nFinished: {label}")
+    else:
+        print(
+            f"\n'{label}' finished with exit code {result.returncode}.",
+            file=sys.stderr,
+        )
+    return result.returncode
+
+
+def interactive_menu(working_directory: Path) -> int:
+    menu_commands = ["sample", "cluster", "plot", "validate", "tests", "help"]
+    while True:
+        print("\nVCMC")
+        print("====")
+        for number, command in enumerate(menu_commands, start=1):
+            if command == "help":
+                print(f"{number}. Help")
+            else:
+                print(f"{number}. {PROGRAMS[command][0]}")
+        print("0. Exit")
+
+        try:
+            choice = input("\nChoose an option: ").strip().lower()
+        except EOFError:
+            print()
+            return 0
+
+        if choice in {"0", "q", "quit", "exit"}:
+            return 0
+        valid_choices = {
+            str(index)
+            for index in range(1, len(menu_commands) + 1)
+        }
+        if choice not in valid_choices:
+            print(
+                "Invalid option. Enter a number from 0 to "
+                f"{len(menu_commands)}."
+            )
+            continue
+
+        command = menu_commands[int(choice) - 1]
+        if command == "help":
+            print()
+            show_workflow_help()
+        else:
+            run_program(command, working_directory)
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    working_directory = Path(arguments.working_directory).expanduser().resolve()
+    if not working_directory.is_dir():
+        print(
+            f"Error: working directory '{working_directory}' does not exist.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if arguments.command is None:
+        return interactive_menu(working_directory)
+    if arguments.command == "help":
+        return show_workflow_help()
+    return run_program(arguments.command, working_directory)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nOperation cancelled by the user.", file=sys.stderr)
+        raise SystemExit(130)
